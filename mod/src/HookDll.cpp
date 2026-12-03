@@ -1990,46 +1990,6 @@ bool ExclusiveRequested() {
         g_ipcEnabled.load(std::memory_order_acquire) &&
         g_audioCoreGate.UiEnabled();
 }
-std::atomic<std::uint32_t> g_lastRewoundSampleRate{0};
-std::atomic<ULONGLONG> g_lastRewindTickMs{0};
-
-DWORD WINAPI AutoRewindAfterRateSwitchThread(void* param) {
-    const auto targetRate = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(param));
-    // Wait for any hardware clock switch / 0x88890026 endpoint reopen and DAC relay unmute.
-    Sleep(600);
-    if (ammod::ProcessExiting()) return 0;
-
-    wchar_t modulePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(g_module, modulePath, static_cast<DWORD>(std::size(modulePath)));
-    if (!len || len >= std::size(modulePath)) return 0;
-    const auto helper = std::filesystem::path(modulePath).parent_path() / L"am_exclusive_media_control.exe";
-    if (!std::filesystem::exists(helper)) return 0;
-
-    std::wstring cmd = L"\"" + helper.wstring() + L"\" rewind-current";
-    STARTUPINFOW startup{sizeof(startup)};
-    PROCESS_INFORMATION proc{};
-    if (CreateProcessW(helper.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                       nullptr, helper.parent_path().c_str(), &startup, &proc)) {
-        CloseHandle(proc.hThread);
-        CloseHandle(proc.hProcess);
-        Log(L"auto rewind triggered after sample rate switch rate=" + std::to_wstring(targetRate));
-    }
-    return 0;
-}
-
-void MaybeAutoRewindOnSampleRateSwitch(std::uint32_t newRate) noexcept {
-    if (newRate == 0) return;
-    const std::uint32_t previousRate = g_lastRewoundSampleRate.exchange(newRate, std::memory_order_acq_rel);
-    if (previousRate == newRate) return;
-    const ULONGLONG now = GetTickCount64();
-    const ULONGLONG last = g_lastRewindTickMs.load(std::memory_order_acquire);
-    if (last != 0 && now - last < 3000) return;
-    g_lastRewindTickMs.store(now, std::memory_order_release);
-    HANDLE thread = CreateThread(
-        nullptr, 0, &AutoRewindAfterRateSwitchThread,
-        reinterpret_cast<void*>(static_cast<std::uintptr_t>(newRate)), 0, nullptr);
-    if (thread) CloseHandle(thread);
-}
 
 void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntimeEventSnapshot& snapshot) noexcept {
     const auto event = snapshot.event;
@@ -2095,7 +2055,6 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
                        ammod::ipc::ErrorCategory::None,
                        (floatOutput || !sourceMappingExact) ? L"converted" : depthReduced ? (resampled ? L"resampled-requantized" : L"requantized") :
                            (resampled ? L"resampled" : L"native"), displayFormat, snapshot.contextToken, snapshot.epoch);
-        MaybeAutoRewindOnSampleRateSwitch(format.sampleRate);
         break;
     }
     case ammod::audio_v2::AudioCoreRuntimeEvent::Faulted: {
