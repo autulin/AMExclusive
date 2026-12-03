@@ -199,7 +199,9 @@ sink_.Stop();
 sink_.Close();
 resampledSource_.Reset();
 
-HRESULT hr = sink_.Open(config_.sink);
+auto reopenConfig = config_.sink;
+    reopenConfig.silencePrerollMs = 1000u;
+    HRESULT hr = sink_.Open(reopenConfig);
     if (SUCCEEDED(hr) && IsConverting()) {
         hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
                                         sink_.BufferFrames());
