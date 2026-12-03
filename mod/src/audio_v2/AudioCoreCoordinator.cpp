@@ -190,6 +190,37 @@ HRESULT AudioCoreCoordinator::ResumeEndpoint() noexcept {
     if (sink_.State() != WasapiSinkState::Open) return E_UNEXPECTED;
     return sink_.Start(ActiveSource());
 }
+namespace {
+
+std::uint32_t ReadReopenSilencePrerollMs() noexcept {
+    constexpr std::uint32_t kDefaultMs = 3000u;
+    constexpr std::uint32_t kMaxMs = 10000u;
+    try {
+        HMODULE module{};
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&ReadReopenSilencePrerollMs), &module) ||
+            !module) {
+            return kDefaultMs;
+        }
+        wchar_t path[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path)));
+        if (!len || len >= std::size(path)) return kDefaultMs;
+        std::wstring iniPath(path, len);
+        const auto slash = iniPath.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) return kDefaultMs;
+        iniPath.resize(slash + 1);
+        iniPath += L"am-exclusive.ini";
+        const UINT configured = GetPrivateProfileIntW(
+            L"mod", L"reopen_silence_preroll_ms", kDefaultMs, iniPath.c_str());
+        return configured > kMaxMs ? kMaxMs : static_cast<std::uint32_t>(configured);
+    } catch (...) {
+        return kDefaultMs;
+    }
+}
+
+} // namespace
 
 HRESULT AudioCoreCoordinator::ReopenEndpoint() noexcept {
     if (!queue_ || !source_ || gate_.Phase() != AudioCoreGatePhase::Active) {
@@ -200,7 +231,7 @@ sink_.Close();
 resampledSource_.Reset();
 
 auto reopenConfig = config_.sink;
-    reopenConfig.silencePrerollMs = 1000u;
+    reopenConfig.silencePrerollMs = ReadReopenSilencePrerollMs();
     HRESULT hr = sink_.Open(reopenConfig);
     if (SUCCEEDED(hr) && IsConverting()) {
         hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
