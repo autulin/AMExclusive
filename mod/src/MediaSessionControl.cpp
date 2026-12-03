@@ -117,7 +117,8 @@ bool RestartCurrentItem(const GlobalSystemMediaTransportControlsSession& session
 
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2 || (_wcsicmp(argv[1], L"restart-current") != 0 &&
-                      _wcsicmp(argv[1], L"reject-current") != 0)) return 2;
+                      _wcsicmp(argv[1], L"reject-current") != 0 &&
+                          _wcsicmp(argv[1], L"rewind-current") != 0    )) return 2;
 
     init_apartment(apartment_type::multi_threaded);
     const auto manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
@@ -130,7 +131,16 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     if (!appleSession) return 3;
-
+    if (_wcsicmp(argv[1], L"rewind-current") == 0) {
+        const auto timeline = appleSession.GetTimelineProperties();
+        const bool rewound = appleSession.TryChangePlaybackPositionAsync(
+            timeline.StartTime().count()).get();
+        LogRecovery("rewind-current start100ns=" +
+                        std::to_string(timeline.StartTime().count()) +
+            " rewound=" + std::to_string(rewound));
+        return rewound ? 0 : 5;
+    }
+    
     if (_wcsicmp(argv[1], L"reject-current") == 0) {
         const bool stopAccepted = appleSession.TryStopAsync().get();
         bool stopConfirmed = false;
