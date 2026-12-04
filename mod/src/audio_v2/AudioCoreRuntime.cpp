@@ -898,8 +898,10 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
             // Only the exact observation or a unique newer live lossless
             // source can supply precision for this cross-thread AudioUnit.
             const auto hintedDepth = sourceBitDepth;
-            if (!registry_.FindCandidateAnyPrecision(sampleRate, channels, observationId,
-                                                       candidateConverter, sourceBitDepth)) {
+            const auto hintObservation = observationId;
+            const bool exactHint = registry_.FindCandidateAnyPrecision(
+                sampleRate, channels, observationId, candidateConverter, sourceBitDepth);
+            if (!exactHint) {
                 // After a sealed streaming EOF and Uninitialize of the same child,
                 // the old source can still be draining at a different source depth.
                 // Exclude only that bound registration from the usual uniqueness check.
@@ -942,6 +944,23 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
                     sourceBitDepth = liveBits;
                     observationId = live.registration.observationId;
                 }
+                LogDiag(L"bind advisory rate=" + std::to_wstring(sampleRate) +
+                        L" hintObs=" + std::to_wstring(hintObservation) +
+                        L" hintBits=" + std::to_wstring(hintedDepth) +
+                        L" exact=0 uniqueLive=" + (uniqueLive ? L"1" : L"0") +
+                        L" uniqueAfterSeek=" + (uniqueAfterSeek ? L"1" : L"0") +
+                        L" ignoredReg=" + std::to_wstring(ignoredRegistrationId) +
+                        L" liveBits=" + std::to_wstring(liveBits) +
+                        L" candidate=" + std::to_wstring(
+                            reinterpret_cast<std::uintptr_t>(candidateConverter)) +
+                        L" bits=" + std::to_wstring(sourceBitDepth));
+            } else {
+                LogDiag(L"bind advisory rate=" + std::to_wstring(sampleRate) +
+                        L" hintObs=" + std::to_wstring(hintObservation) +
+                        L" hintBits=" + std::to_wstring(hintedDepth) +
+                        L" exact=1 candidate=" + std::to_wstring(
+                            reinterpret_cast<std::uintptr_t>(candidateConverter)) +
+                        L" bits=" + std::to_wstring(sourceBitDepth));
             }
         } else if (sourceBitDepth != 0) {
             registry_.FindCandidate(sampleRate, channels, sourceBitDepth, observationId,
@@ -992,6 +1011,16 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
     graphObservationId_ = observationId;
     graphStarted_ = false;
     TryBindGraphLocked();
+    // One line that separates "no candidate resolved" from "candidate resolved
+    // but the bind did not complete", which the existing logs cannot tell apart.
+    LogDiag(L"bind graph unit=" + std::to_wstring(reinterpret_cast<std::uintptr_t>(unit)) +
+            L" candidate=" + std::to_wstring(
+                reinterpret_cast<std::uintptr_t>(candidateConverter)) +
+            L" rate=" + std::to_wstring(sampleRate) +
+            L" bits=" + std::to_wstring(sourceBitDepth) +
+            L" obs=" + std::to_wstring(observationId) +
+            L" bound=" + (graphBound_ ? L"1" : L"0") +
+            L" pending=" + (pendingGraphBind_.converter ? L"1" : L"0"));
     Wake();
 }
 
