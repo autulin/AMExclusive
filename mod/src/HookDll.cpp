@@ -3887,9 +3887,13 @@ DWORD WINAPI InitializeHooks(void*) {
         Log(L"audio core v2 Mod-owned P0 pull worker intentionally disabled; native acquisition passthrough enabled");
     }
     g_audioCoreRuntime.SetUiEnabled(false);
+    const UINT prerollMs = GetPrivateProfileIntW(
+        L"mod", L"rate_switch_silence_preroll_ms", 3000, g_iniPath.c_str());
+    g_audioCoreRuntime.SetRateSwitchSilencePrerollMs(static_cast<std::uint32_t>(prerollMs));
     Log(L"hook DLL loaded; audio core v2 runtime staged with native acquisition passthrough A/B; quality lock installs independently of UI intent");
     Log(L"native acquisition trace=" +
-        std::wstring(g_nativeTraceEnabled.load(std::memory_order_acquire) ? L"enabled" : L"disabled"));
+        std::wstring(g_nativeTraceEnabled.load(std::memory_order_acquire) ? L"enabled" : L"disabled") +
+        L" rate_switch_silence_preroll_ms=" + std::to_wstring(prerollMs));
     if (MH_Initialize() != MH_OK) {
         Log(L"MH_Initialize failed");
         return 1;

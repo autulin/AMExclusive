@@ -159,6 +159,7 @@ public:
     void SetUiEnabled(bool enabled) noexcept;
     void SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept;
     void SetAllowResampling(bool enabled) noexcept;
+    void SetRateSwitchSilencePrerollMs(std::uint32_t milliseconds) noexcept;
     bool UiEnabled() const noexcept { return uiEnabled_.load(std::memory_order_acquire); }
 
     // UI transport intents are control-plane only. They gate when the exact
@@ -337,6 +338,7 @@ private:
     std::atomic<bool> abandoned_{};
     std::atomic<std::uint32_t> hardwareBufferMs_{20};
     std::atomic<bool> allowResampling_{};
+    std::atomic<std::uint32_t> rateSwitchSilencePrerollMs_{};
     HANDLE wakeEvent_{};
     HANDLE workerThread_{};
 
@@ -442,6 +444,7 @@ private:
     // This is deliberately separate from the Active telemetry tick so an
     // observer-only run never arms the v2 graph or endpoint.
     ULONGLONG nextDiagnosticTelemetryTick_{};
+    std::uint32_t lastActiveSampleRate_{};
     bool endpointRecoveryPending_{};
     std::uint32_t endpointRecoveryAttempts_{};
     ULONGLONG endpointRecoveryNextTick_{};

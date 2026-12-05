@@ -218,6 +218,7 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
     nativeHandoffPending_.store(false, std::memory_order_release);
     nativeGraphHandoffPending_.store(false, std::memory_order_release);
     nextTelemetryTick_ = 0;
+    lastActiveSampleRate_ = 0;
     Emit(AudioCoreRuntimeEvent::Disabled, S_OK);
 }
 
@@ -232,6 +233,13 @@ void AudioCoreRuntime::SetHardwareBufferMilliseconds(std::uint32_t milliseconds)
 void AudioCoreRuntime::SetAllowResampling(bool enabled) noexcept {
     // Applied when the next generation is bound; never replace a live stream.
     allowResampling_.store(enabled, std::memory_order_release);
+}
+
+void AudioCoreRuntime::SetRateSwitchSilencePrerollMs(std::uint32_t milliseconds) noexcept {
+    constexpr std::uint32_t kMaxPrerollMs = 10000;
+    rateSwitchSilencePrerollMs_.store(
+        milliseconds > kMaxPrerollMs ? kMaxPrerollMs : milliseconds,
+        std::memory_order_release);
 }
 
 void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
@@ -1843,6 +1851,11 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     // same-graph Pause/Start and ordinary EOF handoffs do not use this path.
     config.sink.primeWithSilence = pausedPlaybackGeneration_ != 0 &&
         pausedPlaybackGeneration_ != generation;
+    const bool rateChanged =
+        lastActiveSampleRate_ == 0 || lastActiveSampleRate_ != format.sampleRate;
+    const std::uint32_t prerollMs = rateChanged
+        ? rateSwitchSilencePrerollMs_.load(std::memory_order_acquire) : 0u;
+    config.sink.silencePrerollMs = prerollMs;
     const bool localFloat32 = snapshot.registration.encodedFormat == kAppleLinearPcm &&
         (snapshot.registration.appleFormatFlags & kAppleFormatFlagIsFloat) != 0 &&
         snapshot.registration.sourceBitDepth == 32;
@@ -1862,7 +1875,20 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;
     config.sink.onLifecycle = callbacks_.onSinkLifecycle;
-    config.queueCapacity = kProductionQueueCapacity;
+    std::size_t queueCapacity = kProductionQueueCapacity;
+    if (prerollMs != 0) {
+        // Reserve enough blocks for silence preroll even at 512-frame decoder
+        // packets, plus the baseline reservoir.
+        const std::uint64_t prerollFrames =
+            (static_cast<std::uint64_t>(format.sampleRate) * prerollMs + 999u) / 1000u;
+        const std::size_t prerollBlocks =
+            static_cast<std::size_t>((prerollFrames + 511u) / 512u);
+        queueCapacity = std::clamp<std::size_t>(
+            kProductionQueueCapacity + prerollBlocks,
+            kProductionQueueCapacity,
+            4096u);
+    }
+    config.queueCapacity = queueCapacity;
     config.mediaGeneration = generation;
     // Local int32 has already passed through Apple's float32 P0 output. In
     // compatibility mode accept that decoded stream via the bounded float
@@ -2084,6 +2110,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
     if (callbacks_.finalizeNativeHandoff) {
         callbacks_.finalizeNativeHandoff(callbacks_.context, nativeClient);
     }
+    lastActiveSampleRate_ = coordinator_.OutputFormat().sampleRate;
     ResetEndpointRecoveryLocked();
     Emit(AudioCoreRuntimeEvent::Active, S_OK);
 }
