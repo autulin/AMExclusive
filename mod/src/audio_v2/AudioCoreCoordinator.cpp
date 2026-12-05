@@ -45,6 +45,9 @@ HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) n
 
     config_ = config;
     sourceFormat_ = config.sink.format;
+    lastSinkFormat_ = {};
+    lastSinkBufferFrames_ = 0;
+    lastSinkConverting_ = false;
     config_.sink.sourceReadyEvent = sourceReadyEvent_;
     token_ = *token;
     nextSequence_ = 0;
@@ -153,6 +156,9 @@ HRESULT AudioCoreCoordinator::OpenEndpoint() noexcept {
         gate_.Fail(token_);
         return E_UNEXPECTED;
     }
+    lastSinkFormat_ = sink_.Format();
+    lastSinkBufferFrames_ = sink_.BufferFrames();
+    lastSinkConverting_ = IsConverting();
     return S_OK;
 }
 
@@ -189,6 +195,56 @@ HRESULT AudioCoreCoordinator::ResumeEndpoint() noexcept {
     if (sink_.State() == WasapiSinkState::Running) return S_OK;
     if (sink_.State() != WasapiSinkState::Open) return E_UNEXPECTED;
     return sink_.Start(ActiveSource());
+}
+
+HRESULT AudioCoreCoordinator::ReopenEndpoint(bool& formatChanged) noexcept {
+    formatChanged = false;
+    if (!queue_ || !source_ || gate_.Phase() != AudioCoreGatePhase::Active) {
+        return E_UNEXPECTED;
+    }
+
+    const bool resumeBlocked = sink_.ResumeBlocked();
+    sink_.Stop();
+    sink_.Close();
+
+    HRESULT hr = sink_.Open(config_.sink);
+    if (FAILED(hr)) {
+        sink_.Close();
+        return hr;
+    }
+
+    const bool converting = IsConverting();
+    const bool sameContract =
+        converting == lastSinkConverting_ &&
+        sink_.BufferFrames() == lastSinkBufferFrames_ &&
+        sink_.Format() == lastSinkFormat_;
+    if (!sameContract) {
+        if (converting) {
+            hr = resampledSource_.Configure(*source_, sourceFormat_, sink_.Format(),
+                                            sink_.BufferFrames());
+        } else {
+            resampledSource_.Reset();
+        }
+        if (FAILED(hr)) {
+            sink_.Close();
+            return hr;
+        }
+    }
+
+    // Open() resets resumeBlocked_; restore the caller's gate before Start()
+    // spawns the render thread so there is no race with producer notifications.
+    sink_.SetResumeBlocked(resumeBlocked);
+    hr = sink_.Start(ActiveSource());
+    if (FAILED(hr)) {
+        sink_.Close();
+        return hr;
+    }
+
+    formatChanged = !sameContract;
+    lastSinkFormat_ = sink_.Format();
+    lastSinkBufferFrames_ = sink_.BufferFrames();
+    lastSinkConverting_ = converting;
+    return S_OK;
 }
 
 IIntegerPcmSource& AudioCoreCoordinator::ActiveSource() noexcept {

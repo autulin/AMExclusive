@@ -281,6 +281,8 @@ private:
     // captured IPC context; the fault observer never touches the P0 producer.
     // Legacy non-fault observers remain serialized with coordinator state.
     void Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcept;
+    void EmitWithSinkStats(AudioCoreRuntimeEvent event, HRESULT result,
+                           const WasapiSinkStats* sinkStats) noexcept;
     void FlushPendingEvents() const noexcept;
     void AdvanceEventEpochLocked() noexcept;
     bool EventCurrentLocked(const AudioCoreRuntimeEventSnapshot&) const noexcept;
@@ -319,6 +321,11 @@ private:
     void RetireCompletedCaptureLocked(void* converter) noexcept;
     void TryBindPendingGraphLocked() noexcept;
     void RetireCaptureLocked(bool keepGraph, bool keepPendingCapture = false) noexcept;
+    void ResetEndpointRecoveryLocked() noexcept;
+    bool IsEndpointRecoveryAllowedLocked() const noexcept;
+    bool ShouldAbandonEndpointRecoveryLocked() const noexcept;
+    bool ServiceEndpointRecoveryLocked(const WasapiSinkStats& liveStats,
+                                       HRESULT& sinkError) noexcept;
     bool BuildFormat(const ConverterRegistrationSnapshot& snapshot,
                      PcmFormat& output) const noexcept;
     std::uint32_t PeriodFrames(std::uint32_t sampleRate) const noexcept;
@@ -435,6 +442,13 @@ private:
     // This is deliberately separate from the Active telemetry tick so an
     // observer-only run never arms the v2 graph or endpoint.
     ULONGLONG nextDiagnosticTelemetryTick_{};
+    bool endpointRecoveryPending_{};
+    std::uint32_t endpointRecoveryAttempts_{};
+    ULONGLONG endpointRecoveryNextTick_{};
+    ULONGLONG endpointRecoveryStableTick_{};
+    HRESULT endpointRecoveryFirstError_{S_OK};
+    bool endpointRecoveryHasFaultStats_{};
+    WasapiSinkStats endpointRecoveryFaultStats_{};
 
     // A decoder cookie may arrive before its float32 P0 converter is
     // registered (or on a different converter handle).  Keep the latest

@@ -243,7 +243,8 @@ void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
         (revision == 0 || revision <= latestPlaybackStateRevision_)) return;
     if (revision != 0) latestPlaybackStateRevision_ = revision;
     if (coordinator_.Phase() == AudioCoreGatePhase::Active &&
-        (coordinator_.SinkState() == WasapiSinkState::Running || resumePrebufferPending_)) {
+        (coordinator_.SinkState() == WasapiSinkState::Running ||
+         resumePrebufferPending_ || endpointRecoveryPending_)) {
         userPauseIntent_ = true;
         resumePrebufferPending_ = false;
         resumeProducerPending_ = false;
@@ -1501,24 +1502,44 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
         {
             ControlScope lock(*this);
             nextDiagnosticTelemetryTick_ = 0;
-            if (graphBound_ && coordinator_.SinkState() == WasapiSinkState::Faulted) {
-                const auto sink = coordinator_.Sink().Stats();
-                HRESULT sinkError = sink.lastError;
-                const bool terminalDrainTimedOut =
-                    sinkError == ammod::audio::kEndpointDrainTimeout &&
-                    coordinator_.Phase() == AudioCoreGatePhase::Active &&
-                    endOfStreamDrainPending_ && endOfStreamDrainConverter_ &&
-                    endOfStreamDrainConverter_ == BoundConverter() &&
-                    sink.clientStarts != 0 && sink.submittedFrames != 0 &&
-                    sink.endOfStreamSubmitted && !sink.endOfStreamComplete &&
-                    SUCCEEDED(sink.clockReadResult);
-                if (terminalDrainTimedOut) {
-                    sinkError = FinalizeEndOfStreamDrainLocked(sinkError);
+            bool recoveringThisTick = false;
+            const bool sinkFaulted = coordinator_.SinkState() == WasapiSinkState::Faulted;
+            if (graphBound_ && (sinkFaulted || endpointRecoveryPending_)) {
+                const auto liveSinkStats = coordinator_.Sink().Stats();
+                HRESULT sinkError = endpointRecoveryPending_
+                    ? endpointRecoveryFirstError_ : liveSinkStats.lastError;
+                bool terminalDrainTimedOut = false;
+                if (sinkFaulted && !endpointRecoveryPending_) {
+                    terminalDrainTimedOut =
+                        sinkError == ammod::audio::kEndpointDrainTimeout &&
+                        coordinator_.Phase() == AudioCoreGatePhase::Active &&
+                        endOfStreamDrainPending_ && endOfStreamDrainConverter_ &&
+                        endOfStreamDrainConverter_ == BoundConverter() &&
+                        liveSinkStats.clientStarts != 0 && liveSinkStats.submittedFrames != 0 &&
+                        liveSinkStats.endOfStreamSubmitted && !liveSinkStats.endOfStreamComplete &&
+                        SUCCEEDED(liveSinkStats.clockReadResult);
+                    if (terminalDrainTimedOut) {
+                        sinkError = FinalizeEndOfStreamDrainLocked(sinkError);
+                        ResetEndpointRecoveryLocked();
+                    }
                 }
-                if (!terminalDrainTimedOut || FAILED(sinkError)) {
+                constexpr HRESULT kResourcesInvalidated = static_cast<HRESULT>(0x88890026L);
+                if (!terminalDrainTimedOut &&
+                    (endpointRecoveryPending_ || sinkError == kResourcesInvalidated)) {
+                    recoveringThisTick = ServiceEndpointRecoveryLocked(liveSinkStats, sinkError);
+                } else if (!terminalDrainTimedOut) {
+                    // A distinct non-retryable fault arrived; do not attach stale
+                    // stats from an earlier recovery cycle.
+                    ResetEndpointRecoveryLocked();
+                }
+                if (!recoveringThisTick && (!terminalDrainTimedOut || FAILED(sinkError))) {
                     if (SUCCEEDED(sinkError)) sinkError = E_UNEXPECTED;
+                    const bool useSavedStats = endpointRecoveryHasFaultStats_;
+                    const WasapiSinkStats savedStats = endpointRecoveryFaultStats_;
+                    ResetEndpointRecoveryLocked();
                     uiEnabled_.store(false, std::memory_order_release);
-                    Emit(AudioCoreRuntimeEvent::Faulted, sinkError);
+                    EmitWithSinkStats(AudioCoreRuntimeEvent::Faulted, sinkError,
+                                      useSavedStats ? &savedStats : nullptr);
                     RetireCaptureLocked(false);
                     registry_.RetireAll();
                     continue;
@@ -1526,34 +1547,41 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
             } else {
                 (void)FinalizeEndOfStreamDrainLocked();
             }
-            TryBindPendingGraphLocked();
-            if (!graphBound_) {
-                if (void* pendingLocal =
-                        pendingLocalRebindConverter_.exchange(nullptr, std::memory_order_acq_rel)) {
-                    ConverterRegistrationSnapshot snapshot{};
-                    if (registry_.Snapshot(pendingLocal, snapshot) &&
-                        snapshot.registration.encodedFormat == kAppleLinearPcm &&
-                        graphUnit_ && graphStarted_) {
-                        graphConverter_ = pendingLocal;
-                        graphRate_ = snapshot.registration.outputFormat.sampleRate;
-                        graphChannels_ = snapshot.registration.outputFormat.channels;
-                        graphSourceBits_ = snapshot.registration.sourceBitDepth;
-                        graphObservationId_ = snapshot.registration.observationId;
-                        TryBindGraphLocked();
-                    } else if (registry_.Snapshot(pendingLocal, snapshot) &&
-                               snapshot.registration.encodedFormat == kAppleLinearPcm) {
-                        pendingLocalRebindConverter_.store(pendingLocal,
-                                                           std::memory_order_release);
+            if (!recoveringThisTick) {
+                TryBindPendingGraphLocked();
+                if (!graphBound_) {
+                    if (void* pendingLocal =
+                            pendingLocalRebindConverter_.exchange(nullptr, std::memory_order_acq_rel)) {
+                        ConverterRegistrationSnapshot snapshot{};
+                        if (registry_.Snapshot(pendingLocal, snapshot) &&
+                            snapshot.registration.encodedFormat == kAppleLinearPcm &&
+                            graphUnit_ && graphStarted_) {
+                            graphConverter_ = pendingLocal;
+                            graphRate_ = snapshot.registration.outputFormat.sampleRate;
+                            graphChannels_ = snapshot.registration.outputFormat.channels;
+                            graphSourceBits_ = snapshot.registration.sourceBitDepth;
+                            graphObservationId_ = snapshot.registration.observationId;
+                            TryBindGraphLocked();
+                        } else if (registry_.Snapshot(pendingLocal, snapshot) &&
+                                   snapshot.registration.encodedFormat == kAppleLinearPcm) {
+                            pendingLocalRebindConverter_.store(pendingLocal,
+                                                               std::memory_order_release);
+                        }
                     }
                 }
+                if (resumePrebufferPending_) TryResumePausedSinkLocked();
+                TryActivateLocked();
             }
-            if (resumePrebufferPending_) TryResumePausedSinkLocked();
-            TryActivateLocked();
             nativePumpBufferedFrames_.store(
                 graphBound_ ? static_cast<std::uint64_t>(coordinator_.BufferedFrames()) : 0,
                 std::memory_order_release);
             if (coordinator_.Phase() == AudioCoreGatePhase::Active) {
                 const auto now = GetTickCount64();
+                if (endpointRecoveryAttempts_ != 0 && !endpointRecoveryPending_ &&
+                    coordinator_.SinkState() == WasapiSinkState::Running &&
+                    endpointRecoveryStableTick_ != 0 && now >= endpointRecoveryStableTick_) {
+                    ResetEndpointRecoveryLocked();
+                }
                 if (nextTelemetryTick_ == 0 || now >= nextTelemetryTick_) {
                     nextTelemetryTick_ = now + 5000;
                     Emit(AudioCoreRuntimeEvent::Telemetry, S_OK);
@@ -1601,6 +1629,11 @@ bool AudioCoreRuntime::EventCurrentLocked(const AudioCoreRuntimeEventSnapshot& e
 }
 
 void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcept {
+    EmitWithSinkStats(event, result, nullptr);
+}
+
+void AudioCoreRuntime::EmitWithSinkStats(AudioCoreRuntimeEvent event, HRESULT result,
+                                         const WasapiSinkStats* sinkStats) noexcept {
     if (!callbacks_.onEvent && !callbacks_.onEventSnapshot) return;
     AudioCoreRuntimeEventSnapshot snapshot{};
     snapshot.event = event;
@@ -1619,7 +1652,7 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     if (event == AudioCoreRuntimeEvent::Telemetry) {
         snapshot.stats = Stats();
     } else if (event == AudioCoreRuntimeEvent::Faulted) {
-        snapshot.stats.sink = coordinator_.Sink().Stats();
+        snapshot.stats.sink = sinkStats ? *sinkStats : coordinator_.Sink().Stats();
         // Captured on the runtime thread so the fault dump gets a coherent
         // teardown/EOF/seek state instead of a cross-thread read of live fields.
         auto& diagnostics = snapshot.diagnostics;
@@ -2051,6 +2084,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
     if (callbacks_.finalizeNativeHandoff) {
         callbacks_.finalizeNativeHandoff(callbacks_.context, nativeClient);
     }
+    ResetEndpointRecoveryLocked();
     Emit(AudioCoreRuntimeEvent::Active, S_OK);
 }
 
@@ -2178,6 +2212,89 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
         graphSourceBits_ = 0;
         graphStarted_ = false;
     }
+    ResetEndpointRecoveryLocked();
+}
+
+void AudioCoreRuntime::ResetEndpointRecoveryLocked() noexcept {
+    endpointRecoveryPending_ = false;
+    endpointRecoveryAttempts_ = 0;
+    endpointRecoveryNextTick_ = 0;
+    endpointRecoveryStableTick_ = 0;
+    endpointRecoveryFirstError_ = S_OK;
+    endpointRecoveryHasFaultStats_ = false;
+    endpointRecoveryFaultStats_ = {};
+}
+
+bool AudioCoreRuntime::IsEndpointRecoveryAllowedLocked() const noexcept {
+    return UiEnabled() && graphBound_ &&
+           coordinator_.Phase() == AudioCoreGatePhase::Active &&
+           !userPauseIntent_ && !graphPaused_ && !seekFence_ &&
+           !resumePrebufferPending_ && !endOfStreamDrainPending_ &&
+           !streamingProducerDrainPending_ && !graphControlPending_ &&
+           !workerStop_.load(std::memory_order_acquire);
+}
+
+bool AudioCoreRuntime::ShouldAbandonEndpointRecoveryLocked() const noexcept {
+    return !UiEnabled() || !graphBound_ ||
+           coordinator_.Phase() != AudioCoreGatePhase::Active ||
+           endOfStreamDrainPending_ || streamingProducerDrainPending_ ||
+           workerStop_.load(std::memory_order_acquire);
+}
+
+bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& liveStats,
+                                                     HRESULT& sinkError) noexcept {
+    constexpr std::uint32_t kMaxAttempts = 3;
+    constexpr std::array<ULONGLONG, kMaxAttempts> kBackoffMs{150, 300, 500};
+    constexpr ULONGLONG kStableWindowMs = 2000;
+    constexpr HRESULT kResourcesInvalidated = static_cast<HRESULT>(0x88890026L);
+
+    const auto now = GetTickCount64();
+    if (!endpointRecoveryPending_) {
+        if (sinkError != kResourcesInvalidated) return false;
+        if (!IsEndpointRecoveryAllowedLocked()) return false;
+        if (endpointRecoveryAttempts_ >= kMaxAttempts) {
+            if (endpointRecoveryHasFaultStats_) sinkError = endpointRecoveryFirstError_;
+            return false;
+        }
+        if (!endpointRecoveryHasFaultStats_) {
+            endpointRecoveryFaultStats_ = liveStats;
+            endpointRecoveryHasFaultStats_ = true;
+            endpointRecoveryFirstError_ = sinkError;
+        }
+        endpointRecoveryPending_ = true;
+        endpointRecoveryNextTick_ = now + kBackoffMs[endpointRecoveryAttempts_];
+        endpointRecoveryStableTick_ = 0;
+        return true;
+    }
+
+    sinkError = endpointRecoveryFirstError_;
+    if (ShouldAbandonEndpointRecoveryLocked()) return false;
+    if (!IsEndpointRecoveryAllowedLocked()) return true;
+    if (now < endpointRecoveryNextTick_) return true;
+
+    bool formatChanged = false;
+    const HRESULT reopened = coordinator_.ReopenEndpoint(formatChanged);
+    ++endpointRecoveryAttempts_;
+    if (SUCCEEDED(reopened)) {
+        endpointRecoveryPending_ = false;
+        endpointRecoveryNextTick_ = 0;
+        // Keep attempt count and original fault stats until the reopened stream
+        // runs stably past kStableWindowMs, preventing an infinite retry loop if
+        // AUDCLNT_E_RESOURCES_INVALIDATED fires again right after StartExit.
+        endpointRecoveryStableTick_ = now + kStableWindowMs;
+        if (formatChanged) {
+            Emit(AudioCoreRuntimeEvent::Active, S_OK);
+        }
+        return true;
+    }
+
+    const bool transient = reopened == kResourcesInvalidated ||
+                           reopened == AUDCLNT_E_DEVICE_IN_USE;
+    if (!transient || endpointRecoveryAttempts_ >= kMaxAttempts) {
+        return false;
+    }
+    endpointRecoveryNextTick_ = now + kBackoffMs[endpointRecoveryAttempts_];
+    return true;
 }
 
 bool AudioCoreRuntime::BuildFormat(const ConverterRegistrationSnapshot& snapshot,

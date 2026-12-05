@@ -65,6 +65,7 @@ public:
     HRESULT Start() noexcept;
     void PauseEndpoint() noexcept;
     HRESULT ResumeEndpoint() noexcept;
+    HRESULT ReopenEndpoint(bool& formatChanged) noexcept;
 
     bool ShouldSuppressNative() const noexcept;
     bool IsEnabled() const noexcept { return gate_.UiEnabled(); }
@@ -130,6 +131,9 @@ private:
     AppleOutputGate outputGate_;
     AudioCoreCoordinatorConfig config_{};
     PcmFormat sourceFormat_{};
+    PcmFormat lastSinkFormat_{};
+    std::uint32_t lastSinkBufferFrames_{};
+    bool lastSinkConverting_{};
     AudioCoreGateToken token_{};
     std::unique_ptr<PcmQueue> queue_;
     std::optional<QueuedPcmSource> source_;
