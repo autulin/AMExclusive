@@ -18,6 +18,24 @@
 
 AMExclusive (AME) is an open-source project designed specifically for Apple Music on Windows. It adds WASAPI exclusive audio output and forces Apple Music to use the highest available audio quality, with the goal of turning Apple Music into a more capable Hi-Fi player that can achieve bit-perfect output on supported hardware and configurations.
 
+## About This Fork (Differences from Upstream / MOTU Optimizations)
+
+This is a personal fork of [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclusive) (based on `113f4d2`), focused on fixing sample-rate switching issues on **MOTU M-Series (e.g., MOTU M2)** and similar USB DACs / audio interfaces:
+
+1. **Automatic recovery on `AUDCLNT_E_RESOURCES_INVALIDATED (0x88890026)` during sample-rate switches**
+   - **Upstream behavior**: With `Sync Windows sample rate to device` enabled in the MOTU control panel (disabling it prevents sample-rate switching), switching rates in WASAPI exclusive mode invalidates the stream with `0x88890026` right after `StartExit`. Upstream treats this as a fatal fault and disables exclusive output, leaving playback silent.
+   - **Fork changes**: Adds non-blocking scheduled retry (`150 / 300 / 500 ms` backoff, up to 3 attempts, resetting only after 2 s of steady playback) in `AudioCoreRuntime` and `AudioCoreCoordinator::ReopenEndpoint()` to rebuild the exclusive sink while preserving the active capture generation and PCM queue. Control callbacks are never blocked, pause/seek/EOS/disable states are respected, original fault diagnostics are preserved if retries are exhausted, and `0x88890026` is classified as `DeviceInvalidated`.
+
+2. **Configurable silence preroll on sample-rate switches to prevent clipped track intros**
+   - **Upstream behavior**: After a sample-rate change, hardware PLL lock and the analog mute relay on interfaces like MOTU M2 take ~2–3 seconds to unmute, clipping the opening seconds of the track.
+   - **Fork changes**: On initial activation or when the sample rate changes (zero extra delay on same-rate track transitions), `WasapiExclusiveSink` sends zero-filled PCM (`flags = 0`) before consuming frame 0 from `PcmQueue`, and `AudioCoreRuntime` automatically scales `PcmQueue` capacity (up to 4096 blocks) to prevent overflow at 96/192 kHz.
+   - **Configuration**: Controlled via `rate_switch_silence_preroll_ms=3000` under `[mod]` in `am-exclusive.ini` (`0`–`10000` ms, `0` disables; restart Apple Music after editing).
+
+3. **Automatic CI builds on `main`**
+   - Pushing source, notice, or workflow changes to `main` automatically runs `Build Setup` and publishes the `AMExclusive-Setup-x64` artifact.
+
+> **Recommended MOTU M-Series setup**: Keep **Sync Windows sample rate to device** enabled in the MOTU control panel, and tune `rate_switch_silence_preroll_ms` in `am-exclusive.ini` (default `3000`) to match your interface's mute-relay unmute time.
+
 ## Development and Test Environment
 
 - Windows 11 x64

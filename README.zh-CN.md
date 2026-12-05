@@ -18,6 +18,24 @@
 
 AMExclusive（AME）是一个专为 Windows 版 Apple Music 设计的开源项目，旨在为 Apple Music 提供 WASAPI 独占音频输出以及强制最高音频规格输出的能力，并以此将 Apple Music 优化为一款在受支持硬件与配置下可实现 bit-perfect 输出的“专业”Hi-Fi 音乐播放器。
 
+## 本 Fork 说明（与原版的区别 / MOTU 优化）
+
+本仓库为基于上游 [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclusive)（基线 `113f4d2`）维护的个人自用版本，主要针对 **MOTU M-Series（如 MOTU M2）** 等在 Windows WDM 驱动中开启硬件时钟同步的声卡做了以下优化与改动：
+
+1. **修复切采样率触发 `AUDCLNT_E_RESOURCES_INVALIDATED (0x88890026)` 导致的静音**
+   - **原版行为**：MOTU M-Series 在控制面板开启 `Sync Windows sample rate to device` 后（关闭则无法切换采样率），WASAPI 独占流切采样率时会在 `StartExit` 后立刻触发 `0x88890026`；原版会将其视为致命故障并关闭独占输出，导致歌曲静音。
+   - **本版改动**：在 `AudioCoreRuntime` 中加入非阻塞退避重试（`150 / 300 / 500 ms`，最多 3 次，稳态运行 2 秒后重置计数），通过 `AudioCoreCoordinator::ReopenEndpoint()` 在保留当前播放代次与 PCM 队列的前提下重建独占 sink；不阻塞控制面，遇到暂停 / seek / EOS / 关闭独占时安全退出，并在重试耗尽时保留首次 `0x88890026` 错误与统计快照。同时将 `0x88890026` 归类为 `DeviceInvalidated`。
+
+2. **新增切采样率静音预热（Silence Preroll），解决歌曲开头吞音**
+   - **原版行为**：MOTU M2 切换采样率后，硬件锁相与模拟静音继电器约需 2–3 秒才能解除静音；原版会立即送出音乐数据，导致歌曲前几秒被静音继电器吞掉。
+   - **本版改动**：仅在首次开启或**采样率发生变化**时（同采样率切歌零额外延迟），`WasapiExclusiveSink` 在消费队列第 0 帧音乐前先发送全零 PCM（`flags = 0`）唤醒并等待 DAC 继电器解锁，同时按采样率与预热时长自动放大 `PcmQueue` 容量（上限 4096 块）防止 96 / 192 kHz 下队列溢流。
+   - **可调参数**：安装目录的 `am-exclusive.ini` 中新增 `rate_switch_silence_preroll_ms=3000`（位于 `[mod]` 下，范围 `0`–`10000` ms，设为 `0` 关闭，修改后重启 Apple Music 生效）。
+
+3. **CI 自动构建**
+   - 修改源码、第三方声明或工作流并推送到本仓库 `main` 分支时，自动触发 `Build Setup` 生成 `AMExclusive-Setup-x64` 安装器。
+
+> **MOTU M-Series 建议配置**：在 MOTU 控制面板中保持开启 **Sync Windows sample rate to device**；如切采样率后仍吞掉少量开头或等待偏长，可微调 `am-exclusive.ini` 中的 `rate_switch_silence_preroll_ms`（默认 `3000`）。
+
 ## 开发与测试环境
 
 - Windows 11 x64
