@@ -2,6 +2,12 @@ name: Build Setup
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'mod/**'
+      - 'THIRD_PARTY_NOTICES.md'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
