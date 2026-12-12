@@ -204,7 +204,16 @@ HRESULT AudioCoreCoordinator::ReopenEndpoint(bool& formatChanged) noexcept {
     }
 
     const bool resumeBlocked = sink_.ResumeBlocked();
+    const bool wasOpen = sink_.State() != WasapiSinkState::Closed;
     sink_.Stop();
+    if (wasOpen) {
+        // Carry over only unplayed silence preroll if invalidation hit during
+        // an initial sample-rate switch; once music playback has started
+        // (remaining == 0), reopening must not inject another multi-second gap.
+        config_.sink.primeWithSilence = false;
+        config_.sink.silencePrerollMs = sink_.RemainingSilencePrerollMs();
+        config_.sink.previousSampleRate = 0;
+    }
     sink_.Close();
 
     HRESULT hr = sink_.Open(config_.sink);

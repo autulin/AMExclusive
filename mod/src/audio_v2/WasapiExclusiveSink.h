@@ -47,6 +47,10 @@ struct WasapiSinkConfig final {
     // Zero-PCM silence preroll (flags=0) before the first media frame on
     // sample-rate switches so USB DAC mute relays can unmute without clipping.
     std::uint32_t silencePrerollMs{};
+    // Negotiated sample rate of the previous active endpoint (0 if unknown or
+    // forced preroll). Compared against the negotiated endpoint rate so
+    // resampling to a constant DAC rate does not trigger spurious prerolls.
+    std::uint32_t previousSampleRate{};
     // Non-owning producer notification. The coordinator owns this handle and
     // keeps it valid until the sink has stopped and closed.
     HANDLE sourceReadyEvent{};
@@ -113,6 +117,7 @@ public:
     bool EndOfStreamComplete() const noexcept {
         return endOfStreamComplete_.load(std::memory_order_acquire);
     }
+    std::uint32_t RemainingSilencePrerollMs() const noexcept;
     // The coordinator blocks the render thread from consuming a producer
     // notification while it pauses/resumes Apple's graph.  This closes the
     // small race where the source becomes ready between the worker's state

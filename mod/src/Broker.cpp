@@ -963,8 +963,15 @@ void HandleMessage(const Message& incoming, HANDLE source) {
 // process ID is unchanged; status broadcasts can arrive out of order.
 std::vector<HANDLE> BeginAgentConnectionLocked(HANDLE pipe) {
     std::vector<HANDLE> superseded;
-    for (const auto& client : g_clients)
-        if (client.role == Role::Agent && client.pipe != pipe) superseded.push_back(client.pipe);
+    for (const auto& client : g_clients) {
+        if (client.role == Role::Agent && client.pipe != pipe) {
+            HANDLE duplicate{};
+            if (DuplicateHandle(GetCurrentProcess(), client.pipe, GetCurrentProcess(), &duplicate,
+                                0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                superseded.push_back(duplicate);
+            }
+        }
+    }
     g_authoritativeAgentPipe = pipe;
     CoCreateGuid(&g_status.requestId);
     ++g_status.generation;
@@ -1018,7 +1025,10 @@ void ClientThread(HANDLE pipe) {
         g_clients.push_back({pipe, hello.role, hello.senderPid});
         initialStatus = g_status;
     }
-    for (HANDLE retired : supersededAgents) DisconnectNamedPipe(retired);
+    for (HANDLE retired : supersededAgents) {
+        DisconnectNamedPipe(retired);
+        CloseHandle(retired);
+    }
     auto ack = NewMessage(MessageType::HelloAck, Role::Broker);
     ack.generation = initialStatus.generation;
     Log(L"write hello ack pid=" + std::to_wstring(hello.senderPid));

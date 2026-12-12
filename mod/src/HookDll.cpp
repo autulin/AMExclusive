@@ -242,6 +242,7 @@ thread_local GraphFormatCandidate g_threadGraphFormat;
 std::atomic<void*> g_v2PendingLocalConverter{};
 struct LocalPcmQueue {
     std::mutex mutex;
+    std::mutex drainMutex;
     std::condition_variable spaceAvailable;
     std::vector<BYTE> storage;
     std::size_t readOffset{};
@@ -254,7 +255,7 @@ struct LocalPcmQueue {
     std::uint32_t formatFlags{};
     std::size_t maximumBytes{};
     std::size_t hardMaximumBytes{512ULL * 1024ULL * 1024ULL};
-    bool active{};
+    std::atomic<bool> active{};
     bool abandoned{};
     std::uint64_t writeEpoch{};
     std::uint64_t capturedFrames{};
@@ -265,8 +266,8 @@ struct LocalPcmQueue {
     void Push(const void* data, std::size_t byteCount) {
         if (!data || !byteCount || !bytesPerFrame || byteCount % bytesPerFrame != 0) return;
         std::unique_lock lock(mutex);
-        if (storage.empty() && maximumBytes) storage.resize(maximumBytes);
         if (abandoned) return;
+        if (storage.empty() && maximumBytes) storage.resize(maximumBytes);
         if (storage.empty() || byteCount > hardMaximumBytes) {
             droppedFrames += byteCount / bytesPerFrame;
             return;
@@ -338,24 +339,30 @@ struct LocalPcmQueue {
         return copiedBytes == requestedBytes;
     }
 
+    void RecordDroppedFrames(std::uint64_t frames) noexcept {
+        std::lock_guard lock(mutex);
+        droppedFrames += frames;
+    }
+
     void FlushForSeek() {
         std::lock_guard lock(mutex);
         ++writeEpoch;
         readOffset = 0;
         writeOffset = 0;
         sizeBytes = 0;
-        active = true;
+        active.store(true, std::memory_order_release);
         abandoned = false;
         spaceAvailable.notify_all();
     }
     void Abandon() {
         std::lock_guard lock(mutex);
         ++writeEpoch;
-        active = false;
+        active.store(false, std::memory_order_release);
         abandoned = true;
         readOffset = 0;
         writeOffset = 0;
         sizeBytes = 0;
+        std::vector<BYTE>().swap(storage);
         spaceAvailable.notify_all();
     }
 };
@@ -367,6 +374,7 @@ std::unordered_map<void*, ConverterProbeState> g_converterProbes;
 void Log(const std::wstring& message);
 std::wstring AppleFormatText(const AudioStreamBasicDescription* format);
 bool PromoteV2LocalQueue(void* converter);
+void AbandonAllV2LocalQueues();
 
 // Compile-time native-acquisition A/B. The passthrough arm leaves Apple's
 // AudioConverter/AudioQueue scheduler in control and mirrors its post-Fill P0;
@@ -2079,6 +2087,9 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
             Log(L"audio core v2 rejected current playback; AME remains armed result=" +
                 HResultText(result));
         }
+        if (!playbackRejected && !g_audioCoreRuntime.UiEnabled()) {
+            AbandonAllV2LocalQueues();
+        }
         SendAgentEvent(ammod::ipc::MessageType::AttemptFailed,
                        ammod::ipc::RuntimeState::WaitingForStream,
                        true, {}, nullptr, result,
@@ -2088,6 +2099,7 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
         break;
     }
     case ammod::audio_v2::AudioCoreRuntimeEvent::Disabled:
+        if (!g_audioCoreRuntime.UiEnabled()) AbandonAllV2LocalQueues();
         SendAgentEvent(ammod::ipc::MessageType::StatusChanged,
                        ammod::ipc::RuntimeState::Off, false, {}, nullptr, S_OK,
                        ammod::ipc::ErrorCategory::None, {}, {}, snapshot.contextToken, snapshot.epoch);
@@ -2273,6 +2285,22 @@ std::shared_ptr<LocalPcmQueue> FindV2LocalQueue(void* converter) {
     return found != g_converterProbes.end() ? found->second.localQueue : nullptr;
 }
 
+void AbandonAllV2LocalQueues() {
+    std::vector<std::shared_ptr<LocalPcmQueue>> queues;
+    {
+        std::lock_guard lock(g_converterProbeMutex);
+        queues.reserve(g_converterProbes.size());
+        for (auto& [converter, state] : g_converterProbes) {
+            if (state.localQueue) queues.push_back(state.localQueue);
+        }
+        g_converterProbes.clear();
+    }
+    g_v2PendingLocalConverter.store(nullptr, std::memory_order_release);
+    for (auto& queue : queues) {
+        queue->Abandon();
+    }
+}
+
 std::uint32_t V2LocalQueueAvailableFrames(const std::shared_ptr<LocalPcmQueue>& queue) noexcept {
     if (!queue) return 0;
     std::lock_guard lock(queue->mutex);
@@ -2338,7 +2366,13 @@ bool ConvertV2LocalToCanonical(const LocalPcmQueue& queue, const BYTE* raw,
 }
 
 bool DrainV2LocalQueue(void* converter, const std::shared_ptr<LocalPcmQueue>& queue) {
-    if (!converter || !queue || !queue->active || !g_audioCoreRuntime.IsConverterBound(converter)) {
+    if (!converter || !queue) return false;
+    // Serialize local-queue draining across Apple's decoder thread, UI/graph
+    // promotion, and AudioCoreRuntime worker callbacks so ACv2's SPSC queue
+    // never observes concurrent producers.
+    std::lock_guard drainLock(queue->drainMutex);
+    if (!queue->active.load(std::memory_order_acquire) ||
+        !g_audioCoreRuntime.IsConverterBound(converter)) {
         return false;
     }
     thread_local std::array<BYTE, ammod::audio_v2::kMaxBlockFrames * 8u> raw{};
@@ -2355,7 +2389,7 @@ bool DrainV2LocalQueue(void* converter, const std::shared_ptr<LocalPcmQueue>& qu
         std::uint32_t copied{};
         if (!queue->Pop(raw.data(), frames, &copied) || copied != frames) break;
         if (!ConvertV2LocalToCanonical(*queue, raw.data(), frames, canonical.data())) {
-            queue->droppedFrames += frames;
+            queue->RecordDroppedFrames(frames);
             Log(L"v2 pre-SRC PCM canonicalization failed converter=" +
                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)));
             break;
@@ -2370,7 +2404,7 @@ bool DrainV2LocalQueue(void* converter, const std::shared_ptr<LocalPcmQueue>& qu
             2u, frames * static_cast<std::uint32_t>(sizeof(float) * 2u), canonical.data()};
         const ammod::audio_v2::ApplePcmBufferListView list{1u, &buffer};
         if (!g_audioCoreRuntime.OnPcmOutput(converter, canonicalFormat, list, frames)) {
-            queue->droppedFrames += frames;
+            queue->RecordDroppedFrames(frames);
             Log(L"v2 pre-SRC PCM ACv2 intake rejected after staging dequeue converter=" +
                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
                 L" frames=" + std::to_wstring(frames));
@@ -2392,7 +2426,7 @@ bool PromoteV2LocalQueue(void* converter) {
                 L" droppedFrames=" + std::to_wstring(queue->droppedFrames));
             return false;
         }
-        queue->active = true;
+        queue->active.store(true, std::memory_order_release);
         queue->abandoned = false;
     }
     (void)DrainV2LocalQueue(converter, queue);
@@ -2683,7 +2717,7 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
         }
     }
     const bool nativeTrace = g_nativeTraceEnabled.load(std::memory_order_acquire);
-    const auto localQueue = FindV2LocalQueue(converter);
+    const auto localQueue = g_audioCoreRuntime.UiEnabled() ? FindV2LocalQueue(converter) : nullptr;
     const auto traceCall = nativeTrace
         ? g_nativeTraceFillCalls.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     const auto requestedPackets = outputPackets ? *outputPackets : 0u;
@@ -2722,7 +2756,7 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
         trace->lastReturnQpc = exit;
         trace->lastBuffers = InspectNativeTraceBuffers(data);
         trace->lastPackets = InspectNativeTraceInputPackets(descriptions, returned);
-        if (result == 0 && trace->localQueue && data) {
+        if (result == 0 && trace->localQueue && data && g_audioCoreRuntime.UiEnabled()) {
             const auto* list = static_cast<const AppleAudioBufferList*>(data);
             if (list->mNumberBuffers == 1 && list->mBuffers[0].mData &&
                 list->mBuffers[0].mDataByteSize != 0 && returned != 0 &&
@@ -2730,10 +2764,10 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
                     static_cast<std::uint64_t>(returned) * trace->localQueue->bytesPerFrame) {
                 trace->localQueue->Push(list->mBuffers[0].mData,
                                         list->mBuffers[0].mDataByteSize);
-                if (!trace->localQueue->active) {
+                if (!trace->localQueue->active.load(std::memory_order_acquire)) {
                     g_audioCoreRuntime.RequestLocalSuccessorBind(trace->converter);
                 }
-                if (trace->localQueue->active) {
+                if (trace->localQueue->active.load(std::memory_order_acquire)) {
                     (void)DrainV2LocalQueue(trace->converter, trace->localQueue);
                 }
             }
@@ -3794,6 +3828,7 @@ DWORD WINAPI PipeClientLoop(void*) {
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);
                 g_audioCoreRuntime.SetUiEnabled(enabled);
+                if (!enabled) AbandonAllV2LocalQueues();
                 Log(L"broker status received enabled=" +
                     std::to_wstring(incoming.enabledIntent) + L" state=" +
                     std::to_wstring(static_cast<unsigned>(incoming.state)) +
@@ -3847,6 +3882,7 @@ DWORD WINAPI PipeClientLoop(void*) {
             g_audioCoreRuntime.SetUiEnabled(false);
             if (g_pipe == pipe) g_pipe = INVALID_HANDLE_VALUE;
         }
+        AbandonAllV2LocalQueues();
         CloseHandle(pipe);
         Log(L"broker IPC disconnected; local runtime retired while broker-owned intent is preserved");
         Sleep(1000);

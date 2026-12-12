@@ -1495,15 +1495,17 @@ DWORD WINAPI AudioCoreRuntime::WorkerThunk(void* context) noexcept {
 
 DWORD AudioCoreRuntime::WorkerMain() noexcept {
     while (!workerStop_.load(std::memory_order_acquire)) {
-        if (wakeEvent_) WaitForSingleObject(wakeEvent_, 50);
+        const DWORD waitTimeoutMs = (!UiEnabled() && !callbacks_.deepDiagnostics) ? INFINITE : 50u;
+        if (wakeEvent_) WaitForSingleObject(wakeEvent_, waitTimeoutMs);
         if (workerStop_.load(std::memory_order_acquire)) break;
         // The only event dispatcher while the worker runs (see Emit).
         FlushPendingEvents();
         if (!UiEnabled()) {
-            // Keep the classifier observable in the control group without
-            // activating any v2 graph, queue, sink or native-output gate.
-            // The lock also keeps the Stats() snapshot consistent with the
-            // control-thread retirement path.
+            // Keep the classifier observable in deep-diagnostics mode without
+            // activating any v2 graph, queue, sink or native-output gate. In
+            // production (deepDiagnostics == false), stay idle until enabled so
+            // a lingering AMPLibraryAgent does not poll or spam zero telemetry.
+            if (!callbacks_.deepDiagnostics) continue;
             ControlScope lock(*this);
             if (UiEnabled()) continue;
             const auto now = GetTickCount64();
@@ -1857,11 +1859,13 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     // same-graph Pause/Start and ordinary EOF handoffs do not use this path.
     config.sink.primeWithSilence = pausedPlaybackGeneration_ != 0 &&
         pausedPlaybackGeneration_ != generation;
-    const bool rateChanged =
-        lastActiveSampleRate_ == 0 || lastActiveSampleRate_ != format.sampleRate;
-    const std::uint32_t prerollMs = rateChanged
-        ? rateSwitchSilencePrerollMs_.load(std::memory_order_acquire) : 0u;
+    const std::uint32_t configuredPrerollMs =
+        rateSwitchSilencePrerollMs_.load(std::memory_order_acquire);
+    const bool rateMayChange =
+        lastActiveSampleRate_ == 0 || lastActiveSampleRate_ != format.sampleRate || allowConversion;
+    const std::uint32_t prerollMs = rateMayChange ? configuredPrerollMs : 0u;
     config.sink.silencePrerollMs = prerollMs;
+    config.sink.previousSampleRate = lastActiveSampleRate_;
     const bool localFloat32 = snapshot.registration.encodedFormat == kAppleLinearPcm &&
         (snapshot.registration.appleFormatFlags & kAppleFormatFlagIsFloat) != 0 &&
         snapshot.registration.sourceBitDepth == 32;
@@ -2315,6 +2319,7 @@ bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& live
         // runs stably past kStableWindowMs, preventing an infinite retry loop if
         // AUDCLNT_E_RESOURCES_INVALIDATED fires again right after StartExit.
         endpointRecoveryStableTick_ = now + kStableWindowMs;
+        lastActiveSampleRate_ = coordinator_.OutputFormat().sampleRate;
         if (formatChanged) {
             Emit(AudioCoreRuntimeEvent::Active, S_OK);
         }
@@ -2323,7 +2328,11 @@ bool AudioCoreRuntime::ServiceEndpointRecoveryLocked(const WasapiSinkStats& live
 
     const bool transient = reopened == kResourcesInvalidated ||
                            reopened == AUDCLNT_E_DEVICE_IN_USE;
-    if (!transient || endpointRecoveryAttempts_ >= kMaxAttempts) {
+    if (!transient) {
+        sinkError = reopened;
+        return false;
+    }
+    if (endpointRecoveryAttempts_ >= kMaxAttempts) {
         return false;
     }
     endpointRecoveryNextTick_ = now + kBackoffMs[endpointRecoveryAttempts_];

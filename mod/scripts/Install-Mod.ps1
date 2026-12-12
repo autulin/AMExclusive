@@ -173,6 +173,7 @@ Write-ProgressMilestone 32 'stop_runtime'
 $preservedMode = $null
 $preservedPeriod100ns = $null
 $preservedAllowResampling = $null
+$preservedRateSwitchPrerollMs = $null
 foreach ($existingIni in @(
     (Join-Path $install 'am-exclusive.ini')
 )) {
@@ -191,9 +192,17 @@ foreach ($existingIni in @(
                 $preservedPeriod100ns = $candidatePeriod
             }
         }
+        if ($line -match '^\s*rate_switch_silence_preroll_ms\s*=\s*(\d+)\s*$') {
+            [uint32]$candidatePreroll = 0
+            if ([uint32]::TryParse($Matches[1], [ref]$candidatePreroll) -and
+                $candidatePreroll -le 10000) {
+                $preservedRateSwitchPrerollMs = $candidatePreroll
+            }
+        }
     }
     if ($preservedMode -and $preservedPeriod100ns -and
-        $null -ne $preservedAllowResampling) { break }
+        $null -ne $preservedAllowResampling -and
+        $null -ne $preservedRateSwitchPrerollMs) { break }
 }
 
 if (Test-Path -LiteralPath $install -PathType Container) {
@@ -238,6 +247,14 @@ if ($null -ne $preservedAllowResampling) {
     $iniText = [IO.File]::ReadAllText($iniPath)
     $iniText = [Text.RegularExpressions.Regex]::Replace(
         $iniText, '(?m)^\s*allow_resampling\s*=.*$', "allow_resampling=$preservedAllowResampling")
+    $utf8NoBom = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
+}
+if ($null -ne $preservedRateSwitchPrerollMs) {
+    $iniPath = Join-Path $install 'am-exclusive.ini'
+    $iniText = [IO.File]::ReadAllText($iniPath)
+    $iniText = [Text.RegularExpressions.Regex]::Replace(
+        $iniText, '(?m)^\s*rate_switch_silence_preroll_ms\s*=.*$', "rate_switch_silence_preroll_ms=$preservedRateSwitchPrerollMs")
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
 }

@@ -641,8 +641,12 @@ bool WasapiExclusiveSink::FramesToClockTicks(std::uint64_t frames,
 
 void WasapiExclusiveSink::ResetClockTimeline() noexcept {
     silencePrimePending_ = config_.primeWithSilence;
-    silencePrerollFramesRemaining_ =
-        (static_cast<std::uint64_t>(config_.format.sampleRate) * config_.silencePrerollMs) / 1000u;
+    const bool rateChanged =
+        config_.previousSampleRate == 0 ||
+        config_.previousSampleRate != config_.format.sampleRate;
+    silencePrerollFramesRemaining_ = rateChanged
+        ? (static_cast<std::uint64_t>(config_.format.sampleRate) * config_.silencePrerollMs) / 1000u
+        : 0u;
     clockSubmittedFrames_ = 0;
     clockGapTicks_ = 0;
     clockPositionValid_ = false;
@@ -904,6 +908,14 @@ void WasapiExclusiveSink::ReleaseComInitialization() noexcept {
 void WasapiExclusiveSink::SetResumeBlocked(bool blocked) noexcept {
     resumeBlocked_.store(blocked, std::memory_order_release);
     if (!blocked && config_.sourceReadyEvent) SetEvent(config_.sourceReadyEvent);
+}
+
+std::uint32_t WasapiExclusiveSink::RemainingSilencePrerollMs() const noexcept {
+    if (silencePrerollFramesRemaining_ == 0 || config_.format.sampleRate == 0) return 0;
+    const auto ms =
+        (silencePrerollFramesRemaining_ * 1000u + config_.format.sampleRate - 1u) /
+        config_.format.sampleRate;
+    return ms > 10000u ? 10000u : static_cast<std::uint32_t>(ms);
 }
 
 void WasapiExclusiveSink::ReleaseInterfaces() noexcept {
