@@ -20,7 +20,7 @@ AMExclusive (AME) is an open-source project designed specifically for Apple Musi
 
 ## About This Fork (Differences from Upstream / MOTU Optimizations)
 
-This is a personal fork of [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclusive) (based on `113f4d2`), focused on fixing sample-rate switching issues on **MOTU M-Series (e.g., MOTU M2)** and similar USB DACs / audio interfaces:
+This is a personal fork of [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclusive) (based on `db0be1f` / 1.92 Nocturne), focused on fixing sample-rate switching issues on **MOTU M-Series (e.g., MOTU M2)** and similar USB DACs / audio interfaces:
 
 1. **Automatic recovery on `AUDCLNT_E_RESOURCES_INVALIDATED (0x88890026)` during sample-rate switches**
    - **Upstream behavior**: With `Sync Windows sample rate to device` enabled in the MOTU control panel (disabling it prevents sample-rate switching), switching rates in WASAPI exclusive mode invalidates the stream with `0x88890026` right after `StartExit`. Upstream treats this as a fatal fault and disables exclusive output, leaving playback silent.
@@ -43,6 +43,8 @@ This is a personal fork of [AntiOblivionis/AMExclusive](https://github.com/AntiO
 - Verified package/framework build `1.1540.23042.0` x64
 - Apple Music for Windows file version `1.7.0.155`
 - Verified package/framework build `1.1792.39682.0` x64
+- Apple Music for Windows file version `1.7.3.57`
+- Verified package/framework build `1.1795.14598.0` x64
 
 This project has only been validated with the development and test versions listed above. Its behavior on other Apple Music versions is not guaranteed.
 
@@ -75,6 +77,7 @@ In Apple Music, open **Settings > Playback** and use the following settings:
 - Turn **Dolby Atmos** off.
 - Turn **Exclusive Mode** on.
 - Enter an integer from `1` through `100` milliseconds in **Hardware buffer** field and select **Apply**. The setting is used when exclusive output opens for the next song. The default is `20` ms; try a higher value if encountering playback problems.
+- If a driver accepts a format but playback sounds wrong, use the **16-bit** or **24-bit song output depth override**. Enter valid bits/container bits (e.g. `24/32`) and select **Apply**. Clear the field and select **Apply** to restore automatic selection. Valid bits must be at least the song’s bit depth. Overrides apply to all devices from the next song onward. Compatibility mode can still change the sample rate while retaining the selected bit depths.
 - Enable **Allow compatible format conversion for unsupported formats** if your device cannot play the original format. The setting applies when the next song opens.
 - Turn **Spatial sound** off.
 
@@ -116,6 +119,17 @@ mod\build\dist\AMExclusive-Setup.exe
 To install or upgrade, run `AMExclusive-Setup.exe` and choose `1`. Then open Apple Music, go to **Settings > Playback**, and enable **Exclusive mode**.
 
 To uninstall, run the same setup and choose `2`, or uninstall **AMExclusive** from **Windows Settings > Apps > Installed apps**.
+
+## Code signing policy
+
+This policy applies to AMExclusive releases signed through the SignPath Foundation program. Each release identifies the signing status of its installer.
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Committer and reviewer — [AntiOblivionis](https://github.com/AntiOblivionis)
+- Signing approver — [AntiOblivionis](https://github.com/AntiOblivionis)
+
+AMExclusive operates locally and does not initiate network connections. Audio processing, communication between AMExclusive components, and diagnostic logging all take place on the device. Apple Music's own data handling is covered by the [Apple Privacy Policy](https://www.apple.com/legal/privacy/).
 
 ## Acknowledgements
 

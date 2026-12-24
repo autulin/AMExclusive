@@ -242,6 +242,11 @@ void AudioCoreRuntime::SetRateSwitchSilencePrerollMs(std::uint32_t milliseconds)
         std::memory_order_release);
 }
 
+void AudioCoreRuntime::SetOutputOverrides(audio::OutputOverrides overrides) noexcept {
+    // Like the hardware buffer setting, changes apply on the next bind.
+    outputOverrides_.store(overrides, std::memory_order_release);
+}
+
 void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
     if (!UiEnabled()) return;
     ControlScope lock(*this);
@@ -1661,6 +1666,8 @@ void AudioCoreRuntime::EmitWithSinkStats(AudioCoreRuntimeEvent event, HRESULT re
     snapshot.converter = BoundConverter();
     snapshot.outputFormat = coordinator_.OutputFormat();
     snapshot.sourceFormat = coordinator_.SourceFormat();
+    if (event == AudioCoreRuntimeEvent::Active)
+        wcsncpy_s(snapshot.endpointId, nativeEndpoint_.c_str(), _TRUNCATE);
     snapshot.resampled = coordinator_.IsResampling();
     snapshot.reducingBitDepth = coordinator_.IsReducingBitDepth();
     snapshot.sourceMappingExact = coordinator_.IsSourceMappingExact();
@@ -1870,8 +1877,14 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
         (snapshot.registration.appleFormatFlags & kAppleFormatFlagIsFloat) != 0 &&
         snapshot.registration.sourceBitDepth == 32;
     const bool decodedLossyAac = IsLossyAacFormat(snapshot.registration.encodedFormat);
-    const auto candidates = ammod::audio::SelectBitPerfectFormatCandidates(
-        snapshot.registration.sourceBitDepth, localFloat32);
+    const auto sourceBits = snapshot.registration.sourceBitDepth;
+    auto candidates = audio::SelectBitPerfectFormatCandidates(sourceBits, localFloat32);
+    const auto overrideCode = audio::OverrideForSource(outputOverrides_.load(), sourceBits);
+    if (overrideCode) {
+        candidates.values[0] = audio::kOutputOverrides[overrideCode].format;
+        candidates.count = 1;
+        config.sink.fixedOutputDepth = true;
+    }
     config.sink.formatCandidateCount = static_cast<std::uint32_t>(candidates.count);
     for (std::size_t index = 0; index < candidates.count; ++index) {
         config.sink.formatCandidates[index] = {

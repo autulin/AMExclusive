@@ -20,7 +20,7 @@ AMExclusive（AME）是一个专为 Windows 版 Apple Music 设计的开源项�
 
 ## 本 Fork 说明（与原版的区别 / MOTU 优化）
 
-本仓库为基于上游 [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclusive)（基线 `113f4d2`）维护的个人自用版本，主要针对 **MOTU M-Series（如 MOTU M2）** 等在 Windows WDM 驱动中开启硬件时钟同步的声卡做了以下优化与改动：
+本仓库为基于上游 [AntiOblivionis/AMExclusive](https://github.com/AntiOblivionis/AMExclusive)（基线 `db0be1f` / 1.92 Nocturne）维护的个人自用版本，主要针对 **MOTU M-Series（如 MOTU M2）** 等在 Windows WDM 驱动中开启硬件时钟同步的声卡做了以下优化与改动：
 
 1. **修复切采样率触发 `AUDCLNT_E_RESOURCES_INVALIDATED (0x88890026)` 导致的静音**
    - **原版行为**：MOTU M-Series 在控制面板开启 `Sync Windows sample rate to device` 后（关闭则无法切换采样率），WASAPI 独占流切采样率时会在 `StartExit` 后立刻触发 `0x88890026`；原版会将其视为致命故障并关闭独占输出，导致歌曲静音。
@@ -43,6 +43,8 @@ AMExclusive（AME）是一个专为 Windows 版 Apple Music 设计的开源项�
 - 已验证包/框架版本 `1.1540.23042.0` x64
 - Windows 版 Apple Music 文件版本 `1.7.0.155`
 - 已验证包/框架版本 `1.1792.39682.0` x64
+- Windows 版 Apple Music 文件版本 `1.7.3.57`
+- 已验证包/框架版本 `1.1795.14598.0` x64
 
 本项目仅在上述开发与测试版本中完成验证，不保证在其他 Apple Music 版本上的运行效果。
 
@@ -75,6 +77,7 @@ AMExclusive（AME）是一个专为 Windows 版 Apple Music 设计的开源项�
 - 关闭 **杜比全景声**。
 - 开启 **独占模式**。
 - 在 **硬件缓冲区** 中输入 `1`–`100` 毫秒的整数并点击 **确定**。该数值会在下一首歌曲打开独占输出时应用。默认值为 `20` 毫秒，遇到播放问题时可尝试增加数值。
+- 如果驱动报告支持某个格式，播放却异常，可分别为 **16bit 歌曲** 和 **24bit 歌曲** 覆写输出位深。输入“有效位数/容器位数”（例如 `24/32`）并点击 **确定**，留空并确定可恢复自动选择。有效位数不能低于歌曲位深。设置从下次打开歌曲起生效，对所有设备适用。兼容模式仍可调整采样率，但会保留指定的位深组合。
 - 设备无法播放原规格时，可开启 **设备不支持原规格时允许兼容格式转换**，下次打开歌曲时生效。
 - 关闭 **空间音效**。
 
@@ -116,6 +119,10 @@ mod\build\dist\AMExclusive-Setup.exe
 安装或升级时，运行 `AMExclusive-Setup.exe` 并选择 `1`。随后打开 Apple Music，进入 **设置 > 播放**，开启 **独占模式**。
 
 卸载时，运行同一个 Setup 并选择 `2`，或在 **Windows 设置 > 应用 > 已安装的应用** 中卸载 **AMExclusive**。
+
+## Code signing policy
+
+AMExclusive 的音频处理、组件间通信和诊断日志均在本机完成，程序本身不会发起网络连接。签名职责和隐私说明见 [代码签名政策](README.md#code-signing-policy)。
 
 ## 致谢
 

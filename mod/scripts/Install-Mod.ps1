@@ -174,6 +174,7 @@ $preservedMode = $null
 $preservedPeriod100ns = $null
 $preservedAllowResampling = $null
 $preservedRateSwitchPrerollMs = $null
+$preservedOverrides = @{}
 foreach ($existingIni in @(
     (Join-Path $install 'am-exclusive.ini')
 )) {
@@ -181,6 +182,9 @@ foreach ($existingIni in @(
     foreach ($line in [IO.File]::ReadAllLines($existingIni)) {
         if ($line -match '^\s*mode\s*=\s*(probe|exclusive)\s*$') {
             $preservedMode = $Matches[1].ToLowerInvariant()
+        }
+        if ($line -match '^\s*(output_override_16|output_override_24)\s*=\s*(16/16|16/24|16/32|24/24|24/32|32/32)\s*$') {
+            $preservedOverrides[$Matches[1].ToLowerInvariant()] = $Matches[2]
         }
         if ($line -match '^\s*allow_resampling\s*=\s*([01])\s*$') {
             $preservedAllowResampling = [int]$Matches[1]
@@ -202,7 +206,8 @@ foreach ($existingIni in @(
     }
     if ($preservedMode -and $preservedPeriod100ns -and
         $null -ne $preservedAllowResampling -and
-        $null -ne $preservedRateSwitchPrerollMs) { break }
+        $null -ne $preservedRateSwitchPrerollMs -and
+        $preservedOverrides.Count -eq 2) { break }
 }
 
 if (Test-Path -LiteralPath $install -PathType Container) {
@@ -257,6 +262,14 @@ if ($null -ne $preservedRateSwitchPrerollMs) {
         $iniText, '(?m)^\s*rate_switch_silence_preroll_ms\s*=.*$', "rate_switch_silence_preroll_ms=$preservedRateSwitchPrerollMs")
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($iniPath, $iniText, $utf8NoBom)
+}
+if ($preservedOverrides.Count) {
+    $iniPath = Join-Path $install 'am-exclusive.ini'
+    $iniText = [IO.File]::ReadAllText($iniPath)
+    foreach ($key in $preservedOverrides.Keys) {
+        $iniText = [regex]::Replace($iniText, "(?m)^$key=[^\r\n]*", "$key=$($preservedOverrides[$key])")
+    }
+    [IO.File]::WriteAllText($iniPath, $iniText, [Text.UTF8Encoding]::new($false))
 }
 # Only this file is intentionally transformed to preserve the user's settings.
 $expectedHashes['am-exclusive.ini'] = Get-Sha256Hex (Join-Path $install 'am-exclusive.ini')
